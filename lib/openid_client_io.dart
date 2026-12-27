@@ -86,11 +86,19 @@ class Authenticator {
   Future<Credential> authorize() async {
     var state = flow.authenticationUri.queryParameters['state']!;
 
-    _requestsByState[state] = Completer();
-    await _startServer(port, htmlPage, redirectMessage);
-    urlLancher(flow.authenticationUri.toString());
+    final request = _requestsByState[state] = Completer<Map<String, String>>();
+    // [cancel] can complete this before the await below listens to it.
+    request.future.ignore();
+    try {
+      await _startServer(port, htmlPage, redirectMessage);
+    } catch (_) {
+      // A leftover entry keeps the next login's server open.
+      _requestsByState.remove(state);
+      rethrow;
+    }
+    if (!request.isCompleted) urlLancher(flow.authenticationUri.toString());
 
-    var response = await _requestsByState[state]!.future;
+    var response = await request.future;
 
     return flow.callback(response);
   }
@@ -104,7 +112,9 @@ class Authenticator {
   /// in the browser.
   Future<void> cancel() async {
     final state = flow.authenticationUri.queryParameters['state'];
-    _requestsByState[state!]?.completeError(Exception('Flow was cancelled'));
+    _requestsByState
+        .remove(state)
+        ?.completeError(Exception('Flow was cancelled'));
     final server = await _requestServers.remove(port);
     await server?.close();
   }
@@ -115,29 +125,52 @@ class Authenticator {
 
   static Future<HttpServer> _startServer(
       int port, String? htmlPage, String? redirectMessage) {
-    return _requestServers[port] ??=
-        (HttpServer.bind(InternetAddress.anyIPv4, port)
-          ..then((requestServer) async {
-            log('Server started at port $port');
-            await for (var request in requestServer) {
-              request.response.statusCode = 200;
-              if (redirectMessage != null) {
-                request.response.headers.contentType = ContentType.html;
-                request.response.writeln(htmlPage ??
-                    '<html>'
-                        '<h1>$redirectMessage</h1>'
-                        '<script>window.close();</script>'
-                        '</html>');
-              }
-              await request.response.close();
-              var result = request.requestedUri.queryParameters;
+    final running = _requestServers[port];
+    if (running != null) return running;
 
-              if (!result.containsKey('state')) continue;
-              await processResult(result);
-            }
+    late final Future<HttpServer> started;
+    // Leaves a server that a later login started on the same port alone.
+    void forget() {
+      if (identical(_requestServers[port], started)) {
+        _requestServers.remove(port);
+      }
+    }
 
-            await _requestServers.remove(port);
-          }));
+    Future<HttpServer> bind() async {
+      final HttpServer requestServer;
+      try {
+        requestServer = await HttpServer.bind(InternetAddress.anyIPv4, port);
+      } catch (_) {
+        forget();
+        rethrow;
+      }
+      log('Server started at port $port');
+      unawaited(_handleRequests(requestServer, htmlPage, redirectMessage)
+          .whenComplete(forget));
+      return requestServer;
+    }
+
+    return _requestServers[port] = started = bind();
+  }
+
+  static Future<void> _handleRequests(HttpServer requestServer,
+      String? htmlPage, String? redirectMessage) async {
+    await for (var request in requestServer) {
+      request.response.statusCode = 200;
+      if (redirectMessage != null) {
+        request.response.headers.contentType = ContentType.html;
+        request.response.writeln(htmlPage ??
+            '<html>'
+                '<h1>$redirectMessage</h1>'
+                '<script>window.close();</script>'
+                '</html>');
+      }
+      await request.response.close();
+      var result = request.requestedUri.queryParameters;
+
+      if (!result.containsKey('state')) continue;
+      await processResult(result);
+    }
   }
 
   /// Processes the result from an authentication flow.
